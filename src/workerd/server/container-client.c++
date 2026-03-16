@@ -28,6 +28,8 @@ namespace {
 
 constexpr uint16_t SIDECAR_INGRESS_PORT = 39001;
 
+constexpr kj::StringPtr SNAPSHOT_VOLUME_PREFIX = "workerd-snap-"_kj;
+
 struct ParsedAddress {
   kj::CidrRange cidr;
   kj::Maybe<uint16_t> port;
@@ -203,11 +205,15 @@ ContainerClient::~ContainerClient() noexcept(false) {
                          .ignoreResult()
                          .catch_([](kj::Exception&&) {});
 
+  // Best-effort cleanup of Docker volumes created for snapshots.
+  auto volumeCleanup = cleanupSnapshotVolumes().catch_([](kj::Exception&&) {});
+
   // Pass the joined cleanup promise to the callback. The callback wraps it with the
   // canceler (so a future client creation can cancel it), stores it so the next
   // ContainerClient can await it, and adds a branch to waitUntilTasks to keep the
   // underlying I/O alive.
-  cleanupCallback(kj::joinPromises(kj::arr(kj::mv(sidecarCleanup), kj::mv(mainCleanup))));
+  cleanupCallback(kj::joinPromises(
+      kj::arr(kj::mv(sidecarCleanup), kj::mv(mainCleanup), kj::mv(volumeCleanup))));
 }
 
 // Docker-specific Port implementation that implements rpc::Container::Port::Server
@@ -885,7 +891,8 @@ kj::Promise<void> ContainerClient::createDockerVolume(kj::StringPtr volumeName) 
       network, kj::str(dockerPath), kj::HttpMethod::POST, kj::str("/volumes/create"), kj::mv(body));
   // 201 = created, 200 = already exists (Docker returns 200 for existing volumes)
   JSG_REQUIRE(response.statusCode == 201 || response.statusCode == 200, Error,
-      "Failed to create Docker volume '", volumeName, "': ", response.statusCode, " ", response.body);
+      "Failed to create Docker volume '", volumeName, "': ", response.statusCode, " ",
+      response.body);
 }
 
 kj::Promise<void> ContainerClient::deleteDockerVolume(kj::StringPtr volumeName) {
@@ -893,11 +900,11 @@ kj::Promise<void> ContainerClient::deleteDockerVolume(kj::StringPtr volumeName) 
       network, kj::str(dockerPath), kj::HttpMethod::DELETE, kj::str("/volumes/", volumeName));
   // 204 = deleted, 404 = not found (both are fine)
   JSG_REQUIRE(response.statusCode == 204 || response.statusCode == 404, Error,
-      "Failed to delete Docker volume '", volumeName, "': ", response.statusCode, " ", response.body);
+      "Failed to delete Docker volume '", volumeName, "': ", response.statusCode, " ",
+      response.body);
 }
 
-kj::Promise<kj::String> ContainerClient::createTempContainerWithVolume(
-    kj::StringPtr volumeName) {
+kj::Promise<kj::String> ContainerClient::createTempContainerWithVolume(kj::StringPtr volumeName) {
   capnp::JsonCodec codec;
   codec.handleByAnnotation<docker_api::Docker::ContainerCreateRequest>();
   capnp::MallocMessageBuilder message;
@@ -910,9 +917,8 @@ kj::Promise<kj::String> ContainerClient::createTempContainerWithVolume(
 
   auto response = co_await dockerApiRequest(network, kj::str(dockerPath), kj::HttpMethod::POST,
       kj::str("/containers/create"), codec.encode(jsonRoot));
-  JSG_REQUIRE(response.statusCode == 201, Error,
-      "Failed to create temp container for volume '", volumeName, "': ",
-      response.statusCode, " ", response.body);
+  JSG_REQUIRE(response.statusCode == 201, Error, "Failed to create temp container for volume '",
+      volumeName, "': ", response.statusCode, " ", response.body);
 
   auto respMessage = decodeJsonResponse<docker_api::Docker::ContainerCreateResponse>(response.body);
   auto respRoot = respMessage->getRoot<docker_api::Docker::ContainerCreateResponse>();
@@ -924,8 +930,27 @@ kj::Promise<void> ContainerClient::deleteTempContainer(kj::StringPtr tempContain
       kj::str("/containers/", tempContainerId, "?force=true"));
   // 204 = deleted, 404 = not found (both are fine)
   JSG_REQUIRE(response.statusCode == 204 || response.statusCode == 404, Error,
-      "Failed to delete temp container '", tempContainerId, "': ",
-      response.statusCode, " ", response.body);
+      "Failed to delete temp container '", tempContainerId, "': ", response.statusCode, " ",
+      response.body);
+}
+
+kj::Promise<void> ContainerClient::cleanupSnapshotVolumes() {
+  auto prefix = kj::str(SNAPSHOT_VOLUME_PREFIX, containerName, "-");
+  auto filterJson = kj::str("{\"name\":[\"", prefix, "\"]}");
+  auto response = co_await dockerApiRequest(network, kj::str(dockerPath), kj::HttpMethod::GET,
+      kj::str("/volumes?filters=", kj::encodeUriComponent(filterJson)));
+
+  if (response.statusCode != 200) {
+    // Best-effort: if we can't list volumes, just bail.
+    co_return;
+  }
+
+  auto message = decodeJsonResponse<docker_api::Docker::VolumeListResponse>(response.body);
+  auto root = message->getRoot<docker_api::Docker::VolumeListResponse>();
+
+  for (auto volume: root.getVolumes()) {
+    co_await deleteDockerVolume(volume.getName());
+  }
 }
 
 ContainerClient::RpcTurn ContainerClient::getRpcTurn() {
@@ -991,6 +1016,38 @@ kj::Promise<void> ContainerClient::start(StartContext context) {
   co_await ensureSidecarStarted();
 
   co_await createContainer(entrypoint, environment, params);
+
+  // Restore directory snapshots into the created (but not yet started) container.
+  if (params.hasSnapshots()) {
+    auto snapshotList = params.getSnapshots();
+    for (auto i: kj::zeroTo(snapshotList.size())) {
+      auto snapshot = snapshotList[i];
+      auto snapshotId = kj::str(snapshot.getId());
+      auto dir = kj::str(snapshot.getDir());
+      auto volumeName = kj::str(SNAPSHOT_VOLUME_PREFIX, containerName, "-", snapshotId);
+
+      // Path::parse() rejects leading '/', so strip it and use toString(true) to restore it.
+      auto parentDir = kj::Path::parse(dir.slice(1)).parent().toString(true);
+
+      auto tempId = co_await createTempContainerWithVolume(volumeName);
+      KJ_DEFER(waitUntilTasks.add(deleteTempContainer(kj::str(tempId))));
+
+      auto tarResponse = co_await dockerApiBinaryRequest(network, kj::str(dockerPath),
+          kj::HttpMethod::GET, kj::str("/containers/", tempId, "/archive?path=/mnt"));
+      JSG_REQUIRE(tarResponse.statusCode == 200, Error, "Failed to read snapshot '", snapshotId,
+          "' from volume '", volumeName, "': ", tarResponse.statusCode);
+
+      // PUT the tar into the created (but not started) main container.
+      auto putResponse = co_await dockerApiBinaryRequest(network, kj::str(dockerPath),
+          kj::HttpMethod::PUT,
+          kj::str("/containers/", containerName,
+              "/archive?path=", kj::encodeUriComponent(parentDir), "&noOverwriteDirNonDir=true"),
+          kj::mv(tarResponse.body));
+      JSG_REQUIRE(putResponse.statusCode == 200, Error, "Failed to restore snapshot '", snapshotId,
+          "' to '", dir, "': ", putResponse.statusCode);
+    }
+  }
+
   co_await startContainer();
 
   containerStarted.store(true, std::memory_order_release);
@@ -1073,13 +1130,12 @@ kj::Promise<void> ContainerClient::snapshotDirectory(SnapshotDirectoryContext co
   auto snapshotId = randomUUID(kj::none);
 
   // GET tar archive of the directory from the running container.
-  auto tarResponse = co_await dockerApiBinaryRequest(network, kj::str(dockerPath),
-      kj::HttpMethod::GET,
-      kj::str("/containers/", containerName, "/archive?path=", kj::encodeUriComponent(dir)));
+  auto tarResponse =
+      co_await dockerApiBinaryRequest(network, kj::str(dockerPath), kj::HttpMethod::GET,
+          kj::str("/containers/", containerName, "/archive?path=", kj::encodeUriComponent(dir)));
 
   if (tarResponse.statusCode == 404) {
-    JSG_FAIL_REQUIRE(Error,
-        "snapshotDirectory(): directory not found in container: ", dir);
+    JSG_FAIL_REQUIRE(Error, "snapshotDirectory(): directory not found in container: ", dir);
   }
   JSG_REQUIRE(tarResponse.statusCode == 200, Error,
       "snapshotDirectory(): failed to read directory '", dir,
@@ -1088,16 +1144,16 @@ kj::Promise<void> ContainerClient::snapshotDirectory(SnapshotDirectoryContext co
   auto tarSize = static_cast<uint64_t>(tarResponse.body.size());
 
   // Create a Docker volume to store the snapshot.
-  auto volumeName = kj::str("workerd-snap-", containerName, "-", snapshotId);
+  auto volumeName = kj::str(SNAPSHOT_VOLUME_PREFIX, containerName, "-", snapshotId);
   co_await createDockerVolume(volumeName);
 
   // Store the tar in the volume via a temp container.
   auto tempId = co_await createTempContainerWithVolume(volumeName);
   KJ_DEFER(waitUntilTasks.add(deleteTempContainer(kj::str(tempId))));
 
-  auto putResponse = co_await dockerApiBinaryRequest(network, kj::str(dockerPath),
-      kj::HttpMethod::PUT, kj::str("/containers/", tempId, "/archive?path=/mnt"),
-      kj::mv(tarResponse.body));
+  auto putResponse =
+      co_await dockerApiBinaryRequest(network, kj::str(dockerPath), kj::HttpMethod::PUT,
+          kj::str("/containers/", tempId, "/archive?path=/mnt"), kj::mv(tarResponse.body));
   JSG_REQUIRE(putResponse.statusCode == 200, Error,
       "snapshotDirectory(): failed to store snapshot in volume '", volumeName,
       "': ", putResponse.statusCode);
